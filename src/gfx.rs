@@ -887,6 +887,23 @@ impl Gfx {
         unsafe { self.rt.FillGeometry(&geo, self.solid(c), None) };
     }
 
+    /// `geo` and the outline `extra` as one shape (None without an outline).
+    fn joined(&self, geo: &ID2D1PathGeometry, extra: &[(f32, f32)]) -> Option<ID2D1PathGeometry> {
+        if extra.len() < 3 {
+            return None;
+        }
+        let poly = self.path(|s| unsafe {
+            s.BeginFigure(pt(extra[0].0, extra[0].1), D2D1_FIGURE_BEGIN_FILLED);
+            for p in &extra[1..] {
+                s.AddLine(pt(p.0, p.1));
+            }
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+        })?;
+        self.path(|sink| unsafe {
+            let _ = geo.CombineWithGeometry(&poly, D2D1_COMBINE_MODE_UNION, None, 0.25, sink);
+        })
+    }
+
     fn path(&self, build: impl FnOnce(&ID2D1GeometrySink)) -> Option<ID2D1PathGeometry> {
         unsafe {
             let geo = self.f().CreatePathGeometry().ok()?;
@@ -955,10 +972,17 @@ impl Gfx {
         }
     }
 
-    pub fn glass_slab(&self, b: Rect, radii: [f32; 4]) {
-        let Some(geo) = self.slab_geo(b, radii) else { return };
+    /// A free-standing shape in glass, joined with a shape of its own if `extra` outlines one
+    /// (the mic's bubble on its top edge): one piece of glass, its tint and the light on its
+    /// rim running over both.
+    pub fn glass_slab_with(&self, b: Rect, radii: [f32; 4], extra: &[(f32, f32)]) {
+        let Some(slab) = self.slab_geo(b, radii) else { return };
+        let geo: ID2D1Geometry = match self.joined(&slab, extra) {
+            Some(both) => both.into(),
+            None => slab.into(),
+        };
         let k = 1.0 + 0.05 * (b.h.min(b.w) / 140.0).min(1.0);
-        self.glass_fill(&geo.into(), b, (b.x + b.w / 2.0, b.y + b.h / 2.0, k));
+        self.glass_fill(&geo, b, (b.x + b.w / 2.0, b.y + b.h / 2.0, k));
         if b.h > 40.0 && b.w > 40.0 {
             if let Some(inner) = self.slab_geo(b.grow(-2.0), radii.map(|r| (r - 2.0).max(0.0))) {
                 self.stroke_geo_gradient(&inner.into(), b, 2.0, &[(0.0, white(0.06)), (0.5, white(0.0)), (1.0, white(0.09))]);

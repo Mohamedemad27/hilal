@@ -31,7 +31,9 @@ pub use city_picker::{CP_H, CP_W};
 mod extras;
 mod folder_downloads;
 mod meetings;
+mod health;
 mod slides;
+mod speed;
 mod toasts;
 pub use settings::{After as SettingsAfter, SW_H, SW_W};
 use crate::store::{self, Store, Task};
@@ -220,14 +222,18 @@ enum Page {
     Apps,
     /// Nova mode: live Qur'an stations.
     Radio,
+    /// Nova mode: the connection's speed, on a press.
+    Speed,
+    /// Nova mode: the heart rate and blood oxygen from a smartwatch (once one is heard from).
+    Health,
 }
 
 /// Classic Hilal's pages, in order.
 const PAGES: [Page; 9] =
     [Page::Music, Page::Pomo, Page::Water, Page::Prayer, Page::Download, Page::Claude, Page::Shelf, Page::Todo, Page::System];
 /// Nova mode's (each can be switched off).
-const NOVA_PAGES: [Page; 12] = [
-    Page::Music, Page::Apps, Page::Pomo, Page::Water, Page::Prayer, Page::Radio, Page::Download, Page::Claude, Page::Shelf, Page::Todo, Page::System, Page::Clipboard,
+const NOVA_PAGES: [Page; 14] = [
+    Page::Music, Page::Apps, Page::Pomo, Page::Water, Page::Prayer, Page::Radio, Page::Download, Page::Claude, Page::Shelf, Page::Todo, Page::System, Page::Speed, Page::Health, Page::Clipboard,
 ];
 
 impl Page {
@@ -246,6 +252,8 @@ impl Page {
             Page::Clipboard => "clipboard",
             Page::Apps => "apps",
             Page::Radio => "radio",
+            Page::Speed => "speed",
+            Page::Health => "health",
         }
     }
 
@@ -264,6 +272,8 @@ impl Page {
             Page::Clipboard => "Clipboard",
             Page::Apps => "Apps",
             Page::Radio => "Quran Radio",
+            Page::Speed => "Speed Test",
+            Page::Health => "Health",
         }
     }
 }
@@ -300,6 +310,8 @@ enum Action {
     VolumeBar(f32, f32),
     /// Mutes or unmutes the speakers (the speaker beside the slider).
     SpeakerMute,
+    /// Starts the speed test (or stops it, running).
+    SpeedGo,
     /// The Apps page: open a pinned app, take one off, edit, add.
     AppOpen(usize),
     AppRemove(usize),
@@ -637,6 +649,16 @@ pub struct App {
     apps_loaded: bool,
     /// Quran Radio: the player, its stations being read, the list's scroll.
     radio: crate::radio::Radio,
+    /// The Speed Test page's test, and the speed its gauge shows (easing toward it).
+    speed: crate::speedtest::SpeedTest,
+    speed_shown: Cell<f32>,
+    speed_phase: Cell<crate::speedtest::Phase>,
+    /// The smartwatch being listened to, and what it has said.
+    watch: Option<crate::smartwatch::Watch>,
+    health: health::Health,
+    /// The site's icon for what plays without a picture (by its title), and one being found.
+    site_art: Option<(String, Option<Arc<Vec<u8>>>)>,
+    site_art_rx: Option<(String, std::sync::mpsc::Receiver<Option<Vec<u8>>>)>,
     radio_loading: Option<std::sync::mpsc::Receiver<Vec<crate::radio::Station>>>,
     radio_fetched: bool,
     radio_scroll: usize,
@@ -947,6 +969,13 @@ impl App {
             apps_loaded: false,
             mini_finding: None,
             radio: crate::radio::Radio::new(store_radio_volume),
+            speed: Default::default(),
+            speed_shown: Cell::new(0.0),
+            speed_phase: Cell::new(Default::default()),
+            site_art: None,
+            site_art_rx: None,
+            watch: None,
+            health: Default::default(),
             radio_loading: None,
             radio_fetched: false,
             radio_scroll: 0,
@@ -2008,7 +2037,7 @@ impl App {
             }
             format!("mid-{}x{}", t.w as i32, t.h as i32)
         } else {
-            let page = if self.page == Page::Radio { format!("radio-{:?}", self.radio.state()) } else if self.page == Page::Apps { format!("apps-{}-icons{}", self.pinned_apps().len(), self.app_icons.borrow().values().filter(|i| i.is_some()).count()) } else { self.page.name().to_owned() };
+            let page = if self.page == Page::Radio { format!("radio-{:?}", self.radio.state()) } else if self.page == Page::Speed { format!("speed-{:?}", self.speed.progress().phase) } else if self.page == Page::Apps { format!("apps-{}-icons{}", self.pinned_apps().len(), self.app_icons.borrow().values().filter(|i| i.is_some()).count()) } else { self.page.name().to_owned() };
             let what = if !self.open {
                 if self.welcoming() { "welcome".to_owned() } else if self.prayer_ask.is_some() { "prayer-peek".to_owned() } else if self.water_ask.is_some() { "water-peek".to_owned() } else if self.toast_shown() { self.toast.as_ref().map_or(String::new(), |t| format!("toast-{:04X}-{}", t.icon as u32, t.value.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect::<String>())) } else if self.reminder.is_some() { "reminder-peek".to_owned() } else if self.track_peeking() { "track-peek".to_owned() } else if self.nova_idle() && self.eyes_shown() { "closed-eyes".to_owned() } else if self.nova_idle() { format!("closed-slide{}", self.slide_now()) } else { "closed".to_owned() }
             } else if self.page == Page::Water && self.water_settings {
@@ -2153,7 +2182,7 @@ impl App {
         } else {
             String::new()
         };
-        let dots = (dots, slide, self.weather.as_ref().map(|w| w.temp));
+        let dots = (dots, slide, self.weather.as_ref().map(|w| w.temp), self.heart_now(), self.health.oxygen.map(|o| o.0));
         format!("{}|{:?}|{}|{}|{:?}|{stats}|{dots:?}", win::clock(), self.closed_lyric(), self.pomo.remaining().as_secs(), self.minimal(), self.water_ask)
     }
 
@@ -2298,7 +2327,9 @@ impl App {
             return PAGES.to_vec();
         }
         let hidden = &self.store.features.hidden_pages;
-        let list: Vec<Page> = NOVA_PAGES.iter().copied().filter(|p| !hidden.iter().any(|h| h == p.name())).collect();
+        // (Health: once a smartwatch has been heard from, and while it's on.)
+        let health = self.store.watch_seen && self.store.features.smartwatch;
+        let list: Vec<Page> = NOVA_PAGES.iter().copied().filter(|p| !hidden.iter().any(|h| h == p.name()) && (*p != Page::Health || health)).collect();
         if list.is_empty() { vec![Page::Music] } else { list }
     }
 
@@ -2331,8 +2362,33 @@ impl App {
         self.set_focusable(false);
     }
 
+    /// What plays without a picture of its own, in a browser: its site's icon, looked up once
+    /// per title, in the background (see `site_icon`).
+    fn follow_site_art(&mut self) {
+        if let Some((key, rx)) = &self.site_art_rx {
+            if let Ok(found) = rx.try_recv() {
+                trace(&format!("[art] no picture from the player: {}", if found.is_some() { "the site's icon instead" } else { "no site's icon either" }));
+                self.site_art = Some((key.clone(), found.map(Arc::new)));
+                self.site_art_rx = None;
+            }
+        }
+        let Some(t) = self.track.as_ref().filter(|t| t.art.is_none() && !t.title.trim().is_empty()) else { return };
+        let key = t.title.clone();
+        if self.site_art.as_ref().is_some_and(|(k, _)| *k == key) || self.site_art_rx.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let title = key.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::site_icon::for_playing(&title));
+        });
+        self.site_art_rx = Some((key, rx));
+    }
+
     fn sync_art(&mut self) {
-        let bytes = self.track.as_ref().and_then(|t| t.art.clone());
+        self.follow_site_art();
+        let site = self.site_art.as_ref().filter(|(k, _)| self.track.as_ref().is_some_and(|t| t.title == *k)).and_then(|(_, b)| b.clone());
+        let bytes = self.track.as_ref().and_then(|t| t.art.clone()).or(site);
         let generation = self.gfx.generation;
         let same = match (&self.art, &bytes) {
             (Some((old, _, g)), Some(new)) => Arc::ptr_eq(old, new) && *g == generation,
@@ -2673,6 +2729,14 @@ impl App {
                 self.speakers_toggle();
                 save = false;
             }
+            SpeedGo => {
+                if self.speed.running() {
+                    self.speed.cancel();
+                } else {
+                    self.speed.start();
+                }
+                save = false;
+            }
             AppOpen(i) => {
                 if let Some(a) = self.pinned_apps().get(i) {
                     crate::apps::open(&a.id);
@@ -2917,7 +2981,9 @@ impl App {
             }
             (Some(radii), None) => {
                 if self.glass_live {
-                    g.glass_slab(notch, radii);
+                    // (The mic's bubble, standing on a side, is part of the same glass.)
+                    let bubble: Vec<(f32, f32)> = self.wave_points(s).into_iter().map(|(x, y)| (x, notch.y + y)).collect();
+                    g.glass_slab_with(notch, radii, &bubble);
                 } else {
                     g.slab(notch, radii, BLACK);
                 }
@@ -3244,6 +3310,8 @@ impl App {
             Page::Clipboard => self.clipboard_page(),
             Page::Apps => self.apps_page(),
             Page::Radio => self.radio_page(),
+            Page::Speed => self.speed_page(),
+            Page::Health => self.health_page(),
         }
         if !(self.page == Page::Water && self.water_settings) {
             self.nav();

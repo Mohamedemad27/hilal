@@ -83,6 +83,7 @@ pub enum Feat {
     SmartClip,
     PrivacyDots,
     ClipHistory,
+    Smartwatch,
 }
 
 /// What can't run while the app is borrowed (it opens a dialog of its own).
@@ -451,6 +452,7 @@ impl App {
                     Feat::SmartClip => &mut f.smart_clipboard,
                     Feat::PrivacyDots => &mut f.privacy_dots,
                     Feat::ClipHistory => &mut f.clipboard_history,
+                    Feat::Smartwatch => &mut f.smartwatch,
                 };
                 *v = !*v;
                 if which == Feat::ClipHistory && !self.store.features.clipboard_history {
@@ -673,6 +675,7 @@ impl App {
                 let privacy = vec![
                     sw("Mic & camera dots", f.privacy_dots, Feat::PrivacyDots).note("And a toast naming the app"),
                     sw("Clipboard history", f.clipboard_history, Feat::ClipHistory).note("Kept in memory only"),
+                    sw("Smartwatch", f.smartwatch, Feat::Smartwatch).note("Heart rate and oxygen from an oraimo watch nearby"),
                 ];
                 ("Alerts & Privacy", vec![Group { title: Some("Alerts"), rows: alerts, action: None }, Group { title: Some("Privacy"), rows: privacy, action: None }])
             }

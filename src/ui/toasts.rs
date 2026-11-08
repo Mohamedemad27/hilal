@@ -709,8 +709,13 @@ impl App {
         let b = self.shape_rect(s);
         let wave = self.wave_k(s);
         if wave > 0.0 {
-            let c = if self.glass_live || self.theme().is_some() { [0.0, 0.0, 0.0, 0.7] } else { [0.0, 0.0, 0.0, 1.0] };
-            g.fill_poly(&self.wave_points(s), c);
+            // In glass, it's part of the island's own glass already (drawn with it); in black,
+            // black; under a theme, a dark glass of its own.
+            let theme = self.theme().is_some();
+            if !self.glass_live || theme {
+                let c = if theme { [0.0, 0.0, 0.0, 0.7] } else { [0.0, 0.0, 0.0, 1.0] };
+                g.fill_poly(&self.wave_points(s), c);
+            }
             // Liquid glass: a soft sheen in its upper half and light caught along its rim.
             let (cx, l) = self.bubble_at(s);
             let (r, d) = (BUB_R * wave, BUB_D * wave);

@@ -23,7 +23,18 @@ impl App {
         if !nova && self.radio.want {
             self.radio.stop();
         }
+        // HILAL_RADIO_TEST=<stream>: plays it once, 5 s after start (for testing).
+        static RADIO_TESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if let Some(url) = std::env::var_os("HILAL_RADIO_TEST") {
+            if self.started_at.elapsed().as_secs() >= 5 && !RADIO_TESTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let s = crate::radio::Station { name: "Radio test".to_owned(), url: url.to_string_lossy().into_owned(), official: true };
+                self.radio.set_volume(0.03);
+                self.radio.play(&s);
+            }
+        }
         self.radio.tick();
+        self.speed_test_hook();
+        self.tick_health();
         // Updates.
         self.update_feed.set_on(nova && self.store.features.auto_update);
         while let Ok(r) = self.update_feed.updates.try_recv() {

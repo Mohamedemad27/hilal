@@ -39,7 +39,7 @@ fn exe_name(h: HWND) -> Option<String> {
 }
 
 /// The browsers' main windows, titled (Chromium's class), those whose title has `want` first.
-fn browser_windows(want: &str) -> Vec<(HWND, String)> {
+pub(crate) fn browser_windows(want: &str) -> Vec<(HWND, String)> {
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
         let list = &mut *(l.0 as *mut Vec<HWND>);
         let mut class = [0u16; 64];
@@ -68,7 +68,7 @@ fn browser_windows(want: &str) -> Vec<(HWND, String)> {
 }
 
 /// The address bar's text in a browser window.
-fn address(h: HWND) -> Option<String> {
+pub(crate) fn address(h: HWND) -> Option<String> {
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Accessibility::*;
     unsafe {

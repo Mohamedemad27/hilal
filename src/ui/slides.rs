@@ -27,6 +27,10 @@ impl App {
         if f.slide_stats {
             s.push(1);
         }
+        // The heart rate from the smartwatch, while it's fresh.
+        if self.heart_now().is_some() {
+            s.push(4);
+        }
         if self.meeting_soon().is_some() {
             s.push(3);
         }
@@ -93,6 +97,7 @@ impl App {
                     g.display(&format!("{}%", (v * 100.0).round()), bar.x + bar.w + 4.0, cy, 34.0, 12.0, 700, WHITE, Align::Start);
                 }
             }
+            4 => self.health_slide(l, r, cy),
             3 => {
                 if let Some(m) = self.meeting_soon() {
                     let when = Self::meeting_when(m);

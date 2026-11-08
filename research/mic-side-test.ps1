@@ -2,7 +2,8 @@
 # HILAL_MIC_DRY: clicks only flip a pretend mute (the real microphone is never touched).
 # A click on the closed column's mic (it must not open), then the page opened and a click on
 # the mic in its wave. Pictures and the log's opens and clicks. Settings put back.
-param([string]$Exe = 'K:\hilal\target\release\hilal.exe')
+# -Glass: the notch in glass (else black).
+param([string]$Exe = 'K:\hilal\target\release\hilal.exe', [switch]$Glass)
 Add-Type -TypeDefinition @'
 using System; using System.Runtime.InteropServices;
 public static class QS {
@@ -17,7 +18,7 @@ Get-Process hilal -ErrorAction SilentlyContinue | Stop-Process -Confirm:$false; 
 Copy-Item $st "$st.before-mic-side-test" -Force
 $j = Get-Content $st -Raw | ConvertFrom-Json
 $j.settings | Add-Member -Force nova $true
-$j.settings | Add-Member -Force glass $false
+$j.settings | Add-Member -Force glass ([bool]$Glass)
 $j.settings | Add-Member -Force vertical $true
 $j.settings | Add-Member -Force side_left $true
 $j.settings | Add-Member -Force anchor @(0, 500)

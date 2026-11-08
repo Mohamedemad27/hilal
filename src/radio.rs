@@ -64,9 +64,12 @@ pub enum State {
     Retrying,
 }
 
-/// The player of a station: Windows' own, here in Hilal; or, while the drive the user's
-/// folder is on is full, a Hilal of its own playing it (see `run_apart`).
+/// The player of a station. Usually Windows' own, here in Hilal, fed by Hilal (see
+/// `radio_feed`): first `Waiting` for the station's first frames, then `Here`. A station that
+/// can't be fed (not MP3) is played from its address, by a Hilal of its own (see `run_apart`)
+/// when the drive the user's folder is on is full.
 enum Player {
+    Waiting(crate::radio_feed::Feed),
     Here {
         player: MediaPlayer,
         /// What it plays (its name and picture shown to Windows on it).
@@ -75,6 +78,8 @@ enum Player {
         art: Option<Receiver<Vec<u8>>>,
         /// Its stream ended or failed (see `code`).
         ended: Arc<AtomicBool>,
+        /// What feeds it (stops with it), if fed.
+        _feed: Option<crate::radio_feed::Feed>,
     },
     Apart {
         child: std::process::Child,
@@ -119,13 +124,24 @@ fn watch_end(p: &MediaPlayer, ended: &Arc<AtomicBool>) -> windows::core::Result<
     Ok(())
 }
 
-/// Plays a station, named for Windows (its media controls, and so Hilal's own music views)
-/// as the station under "Quran Radio"; its picture follows (see `show`).
+/// Plays a station from its address (one that can't be fed), as a live stream; named for
+/// Windows (its media controls, and so Hilal's own music views) as the station under "Quran
+/// Radio", its picture following (see `show`).
 fn new_player(url: &str, volume: f64, name: &str) -> windows::core::Result<(MediaPlayer, MediaPlaybackItem)> {
     let p = MediaPlayer::new()?;
-    // A live stream, not a file: it lags less (fewer pauses to buffer).
     p.SetRealTimePlayback(true)?;
     let item = MediaPlaybackItem::Create(&MediaSource::CreateFromUri(&Uri::CreateUri(&HSTRING::from(url))?)?)?;
+    start_player(p, item, volume, name)
+}
+
+/// Plays a station Hilal feeds (see `radio_feed`), named likewise.
+fn fed_player(feed: &crate::radio_feed::Feed, volume: f64, name: &str) -> windows::core::Result<(MediaPlayer, MediaPlaybackItem)> {
+    let p = MediaPlayer::new()?;
+    let item = MediaPlaybackItem::Create(&MediaSource::CreateFromMediaStreamSource(&feed.source()?)?)?;
+    start_player(p, item, volume, name)
+}
+
+fn start_player(p: MediaPlayer, item: MediaPlaybackItem, volume: f64, name: &str) -> windows::core::Result<(MediaPlayer, MediaPlaybackItem)> {
     let _ = show(&item, name, None);
     p.SetSource(&item)?;
     p.SetVolume(volume)?;
@@ -190,6 +206,13 @@ fn spare_profile() -> Option<PathBuf> {
     let dir = PathBuf::from(best).join(".hilal-radio");
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
+}
+
+/// A player here, watched for its stream ending, its picture being found.
+fn here(player: MediaPlayer, item: MediaPlaybackItem, s: &Station, feed: Option<crate::radio_feed::Feed>) -> Player {
+    let ended = Arc::new(AtomicBool::new(false));
+    let _ = watch_end(&player, &ended);
+    Player::Here { player, item, art: Some(find_art(&s.name, s.official)), ended, _feed: feed }
 }
 
 /// Starts a Hilal of its own playing a station, with its user folder in `profile`.
@@ -296,6 +319,8 @@ pub struct Radio {
     started: Instant,
     /// When it was last heard playing (since it was last started).
     alive_at: Option<Instant>,
+    /// What the player was last seen doing (for the log).
+    seen: Option<Option<MediaPlaybackState>>,
 }
 
 /// How long a stream may stay opening or buffering (since it last played, or started)
@@ -304,29 +329,55 @@ const PATIENCE: Duration = Duration::from_secs(15);
 
 impl Radio {
     pub fn new(volume: f64) -> Self {
-        Self { player: None, want: false, volume, station: None, retry_at: None, retries: 0, started: Instant::now(), alive_at: None }
+        Self { player: None, want: false, volume, station: None, retry_at: None, retries: 0, started: Instant::now(), alive_at: None, seen: None }
     }
 
     fn connect(&mut self) {
         self.stop_player();
         let Some(s) = self.station.clone() else { return };
-        self.player = match spare_profile() {
-            Some(profile) => {
-                crate::ui::trace(&format!("[radio] the user folder's drive is full: playing apart, its folder {}", profile.display()));
-                spawn_apart(&s, self.volume, &profile)
-            }
-            None => new_player(&s.url, self.volume, &s.name).ok().map(|(player, item)| {
-                let ended = Arc::new(AtomicBool::new(false));
-                let _ = watch_end(&player, &ended);
-                Player::Here { player, item, art: Some(find_art(&s.name, s.official)), ended }
-            }),
-        };
+        // (HILAL_RADIO_DIRECT: from its address, as before, to compare.)
+        self.player = if std::env::var_os("HILAL_RADIO_DIRECT").is_some() { self.unfed(&s) } else { Some(Player::Waiting(crate::radio_feed::start(&s.url))) };
         self.started = Instant::now();
         self.alive_at = None;
     }
 
+    /// A player for a station Hilal can't feed: from its address (apart, if the user
+    /// folder's drive is full).
+    fn unfed(&self, s: &Station) -> Option<Player> {
+        match spare_profile() {
+            Some(profile) => {
+                crate::ui::trace(&format!("[radio] the user folder's drive is full: playing apart, its folder {}", profile.display()));
+                spawn_apart(s, self.volume, &profile)
+            }
+            None => new_player(&s.url, self.volume, &s.name).ok().map(|(player, item)| here(player, item, s, None)),
+        }
+    }
+
+    /// The station's first frames in: its player (or, if it can't be fed, the other way).
+    fn fed(&mut self) {
+        let (Some(Player::Waiting(feed)), Some(s)) = (&self.player, self.station.clone()) else { return };
+        match feed.format() {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                let Some(Player::Waiting(feed)) = self.player.take() else { return };
+                self.player = match fed_player(&feed, self.volume, &s.name) {
+                    Ok((player, item)) => Some(here(player, item, &s, Some(feed))),
+                    Err(e) => {
+                        crate::ui::trace(&format!("[radio] couldn't be fed ({e}): from its address"));
+                        self.unfed(&s)
+                    }
+                };
+            }
+            Err(()) => {
+                crate::ui::trace("[radio] can't be fed: from its address");
+                self.player = self.unfed(&s);
+            }
+        }
+    }
+
     fn stop_player(&mut self) {
         match self.player.take() {
+            Some(Player::Waiting(_)) => {}
             Some(Player::Here { player: p, .. }) => {
                 let _ = p.Pause();
                 let _ = p.Close();
@@ -349,6 +400,7 @@ impl Radio {
     /// What the player is doing.
     fn playback(&self) -> Option<MediaPlaybackState> {
         match self.player.as_ref()? {
+            Player::Waiting(_) => Some(MediaPlaybackState::Opening),
             Player::Here { player: p, ended, .. } => match code(p.PlaybackSession().ok().and_then(|s| s.PlaybackState().ok()), ended.load(Ordering::Relaxed)) {
                 OPENING => Some(MediaPlaybackState::Opening),
                 PLAYING => Some(MediaPlaybackState::Playing),
@@ -390,7 +442,7 @@ impl Radio {
                 use std::io::Write;
                 let _ = writeln!(stdin, "volume {}", self.volume);
             }
-            None => {}
+            Some(Player::Waiting(_)) | None => {}
         }
     }
 
@@ -414,6 +466,12 @@ impl Radio {
     /// been playing, else after 3, 6, 12 ... s (at most a minute). Paused by hand, the radio
     /// is off (its player kept: played again the same way, it's on again).
     pub fn tick(&mut self) {
+        // Each change of what the player does, in the log.
+        let seen = self.playback();
+        if self.seen != Some(seen) {
+            crate::ui::trace(&format!("[radio] now {:?} (wanted {})", seen, self.want));
+            self.seen = Some(seen);
+        }
         if !self.want {
             if self.player.is_some() && self.playback() == Some(MediaPlaybackState::Playing) {
                 crate::ui::trace("[radio] played again by hand");
@@ -422,7 +480,8 @@ impl Radio {
             }
             return;
         }
-        if self.retry_at.is_none() && self.playback() == Some(MediaPlaybackState::Paused) {
+        // (Only once it has played: starting, a fed player is "paused" a moment.)
+        if self.retry_at.is_none() && self.alive_at.is_some() && self.playback() == Some(MediaPlaybackState::Paused) {
             crate::ui::trace("[radio] paused by hand: off");
             self.want = false;
             return;
@@ -434,6 +493,7 @@ impl Radio {
             }
             return;
         }
+        self.fed();
         // The station's picture, once found.
         if let (Some(Player::Here { item, art, .. }), Some(s)) = (&mut self.player, &self.station) {
             if let Some(bytes) = art.as_ref().and_then(|a| a.try_recv().ok()) {
@@ -449,6 +509,8 @@ impl Radio {
                 false
             }
             Some(MediaPlaybackState::Opening) | Some(MediaPlaybackState::Buffering) => since.elapsed() > PATIENCE,
+            // (Starting, a fed player is "paused" a moment: as opening.)
+            Some(MediaPlaybackState::Paused) if self.alive_at.is_none() => since.elapsed() > PATIENCE,
             _ => since.elapsed() > Duration::from_secs(2),
         };
         if stuck {
@@ -523,7 +585,7 @@ mod tests {
                 use std::io::Write;
                 let _ = writeln!(stdin, "{}", if play { "play" } else { "pause" });
             }
-            None => {}
+            _ => {}
         };
         run(&mut r, 8);
         println!("playing: {:?}", r.state());

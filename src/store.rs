@@ -472,6 +472,8 @@ pub struct Features {
     /// Updates from GitHub, and news from Hilal's repository.
     pub auto_update: bool,
     pub news: bool,
+    /// The heart rate and blood oxygen from a smartwatch nearby (an oraimo watch).
+    pub smartwatch: bool,
 }
 
 impl Default for Features {
@@ -513,6 +515,7 @@ impl Default for Features {
             addr_island: true,
             auto_update: true,
             news: true,
+            smartwatch: true,
         }
     }
 }
@@ -556,6 +559,8 @@ pub struct Store {
     pub brief_day: u32,
     /// The last weather, and when it came (seconds since 1970).
     pub weather: Option<(crate::weather::Weather, u64)>,
+    /// A smartwatch has been heard from (its Health page shows from then on).
+    pub watch_seen: bool,
     pub settings: Settings,
 }
 
